@@ -1,0 +1,42 @@
+# Turnkey local telemetry stack for Claude Code:
+#   OTLP collector -> Prometheus -> Grafana (anonymous admin, dashboard auto-provisioned).
+#
+#   docker compose up -d
+#   open http://localhost:3000   (Grafana -> "Claude Code — Org Usage")
+#
+# Point Claude Code at it with:  ./install.sh --otel   (defaults to localhost:4317)
+# Pin the :latest tags to specific versions before relying on this in production.
+
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"   # OTLP gRPC (Claude Code -> collector)
+      - "4318:4318"   # OTLP HTTP
+      - "8889:8889"   # Prometheus scrape target
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - otel-collector
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_AUTH_DISABLE_LOGIN_FORM=true
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus

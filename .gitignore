@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# ccgauge runtime cache (created per session under ~/.claude, but ignore any local copies)
+cache/
+*.ccgauge.bak
+
+# OS
+.DS_Store

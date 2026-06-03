@@ -1,0 +1,43 @@
+# OpenTelemetry Collector config for Claude Code telemetry.
+# Receives OTLP from Claude Code, exposes metrics to Prometheus, logs events to stdout.
+#
+# add_metric_suffixes:false keeps metric names clean and predictable
+# (claude_code.token.usage -> claude_code_token_usage), so the dashboard PromQL is stable.
+# resource_to_telemetry_conversion promotes resource-level attributes (user, org, session)
+# to labels so you can group by them.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    add_metric_suffixes: false
+    resource_to_telemetry_conversion:
+      enabled: true
+  # Events (user prompts, tool results, etc.) -> collector stdout. Swap for a logs
+  # backend (Loki, Elasticsearch, OTLP) in production.
+  debug:
+    verbosity: normal
+
+service:
+  telemetry:
+    logs:
+      level: warn
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]
