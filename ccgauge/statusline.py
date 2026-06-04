@@ -44,17 +44,19 @@ def build_context(data):
     workspace = data.get("workspace") or {}
     rate = ((data.get("rate_limits") or {}).get("five_hour") or {})
 
+    cw_size = cw.get("context_window_size")
     tdata = {}
     try:
         tdata = transcript.analyze(
             data.get("transcript_path"),
             data.get("session_id", ""),
             _cache_dir(),
+            window_size=cw_size,
         )
     except Exception:
         tdata = {}
 
-    window = cw.get("context_window_size") or 200000
+    window = cw_size or 200000
     used_tokens = cw.get("total_input_tokens")
     if used_tokens is None:
         used_tokens = tdata.get("current_total")

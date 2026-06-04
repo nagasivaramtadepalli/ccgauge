@@ -2,7 +2,8 @@
 
 Two entry points share one record processor (`_process`):
   * analyze()   - incremental + cached, for the hot status-line path. Parses only the
-                  bytes appended since the last render.
+                  bytes appended since the last render. Also caches the context-window
+                  size handed in by Claude Code so report.py can reuse it.
   * full_scan() - one-shot full parse, for report.py. No cache, no offset.
 
 What we extract:
@@ -13,13 +14,16 @@ What we extract:
                      versions whose stdin lacks context_window.*).
   * output_total   - cumulative output tokens generated.
   * turns          - assistant requests seen.
+  * peak_total     - largest context total seen (used to infer window size offline).
   * compactions / last_compaction_turn - context compactions, detected as a sharp
                      turn-over-turn drop in total context. Drives the post-compaction
                      warning.
   * top_results    - the biggest tool_result blocks ({tokens, label}); largest_tool is
                      top_results[0].
   * tool_tallies   - approximate tokens contributed by each tool's results.
-  * repeated_read  - a file Read >= 3 times (lost-context / thrashing signal).
+  * repeated_read  - a source file Read >= 3 times (lost-context / thrashing signal).
+                     Claude Code's own artifacts (tool results, transcripts, temp) are
+                     excluded so the signal stays about the user's files.
 
 Token sizes for tool results are ~4 chars/token estimates; the overhead and current
 totals (straight from API usage blocks) are exact.
@@ -35,12 +39,24 @@ _TOP_N = 5
 _STATE_VERSION = 2
 
 # Compaction heuristic: total drops to < this fraction of the previous turn AND by at
-# least this many absolute tokens. Robust and model-agnostic (no reliance on an
-# undocumented "compaction" record type).
+# least this many absolute tokens. Robust and model-agnostic.
 _COMPACT_DROP_FRACTION = 0.6
 _COMPACT_DROP_ABS = 15000
 
 _READ_TOOLS = ("Read",)
+
+# The repeated-read signal targets the user's source files, not Claude Code's own
+# artifacts (persisted tool results, transcripts, plugin cache, temp scratch).
+_ARTIFACT_MARKERS = ("/.claude/", "/tool-results/", "/.git/")
+_ARTIFACT_PREFIXES = ("/tmp/", "/private/tmp/", "/private/var/folders/", "/var/folders/")
+
+
+def _is_artifact_path(fp):
+    if not fp:
+        return True
+    if any(m in fp for m in _ARTIFACT_MARKERS):
+        return True
+    return fp.startswith(_ARTIFACT_PREFIXES)
 
 
 def _fresh(session_id):
@@ -57,10 +73,11 @@ def _fresh(session_id):
         "compactions": 0,
         "last_compaction_turn": -1,
         "model": None,
+        "window_size": None,    # context window, cached from the status-line stdin
         "tool_use_names": {},   # tool_use_id -> tool name
         "tool_tallies": {},     # tool name -> approx tokens
         "top_results": [],      # [{"tokens": int, "label": str}], sorted desc, len<=_TOP_N
-        "read_counts": {},      # file_path -> times Read
+        "read_counts": {},      # source file_path -> times Read
     }
 
 
@@ -90,6 +107,11 @@ def _save_cache(cache_dir, session_id, state):
         os.replace(tmp, path)
     except OSError:
         pass  # best-effort; never break the status line
+
+
+def cached_window_size(session_id, cache_dir):
+    """Window size the status line last cached for this session, or None."""
+    return _load_cache(cache_dir, session_id).get("window_size")
 
 
 def _cap(d, limit):
@@ -164,7 +186,7 @@ def _process(obj, state):
                 _remember_tool(state, block.get("id"), name)
                 if name in _READ_TOOLS:
                     fp = (block.get("input") or {}).get("file_path")
-                    if fp:
+                    if fp and not _is_artifact_path(fp):
                         rc = state["read_counts"]
                         rc[fp] = rc.get(fp, 0) + 1
                         _cap(rc, _MAX_READ_PATHS)
@@ -187,8 +209,10 @@ def _summary(state):
     return {
         "fixed_overhead": state.get("fixed_overhead"),
         "current_total": state.get("current_total"),
+        "peak_total": state.get("peak_total", 0),
         "output_total": state.get("output_total", 0),
         "model": state.get("model"),
+        "window_size": state.get("window_size"),
         "turns": state.get("turns", 0),
         "compactions": state.get("compactions", 0),
         "last_compaction_turn": state.get("last_compaction_turn", -1),
@@ -199,12 +223,15 @@ def _summary(state):
     }
 
 
-def analyze(transcript_path, session_id, cache_dir):
+def analyze(transcript_path, session_id, cache_dir, window_size=None):
     """Parse new transcript bytes since the last render; return a summary dict.
 
-    Always returns a dict; never raises for expected I/O problems.
+    `window_size` (from Claude Code's stdin) is cached so report.py can reuse the exact
+    value. Always returns a dict; never raises for expected I/O problems.
     """
     state = _load_cache(cache_dir, session_id)
+    if window_size:
+        state["window_size"] = window_size
     if not transcript_path or not os.path.exists(transcript_path):
         return _summary(state)
 
@@ -214,8 +241,10 @@ def analyze(transcript_path, session_id, cache_dir):
         return _summary(state)
 
     offset = state.get("offset", 0)
-    if offset > size:  # truncated/rotated -> start over
+    if offset > size:  # truncated/rotated -> start over (but keep the known window size)
+        ws = state.get("window_size")
         state = _fresh(session_id)
+        state["window_size"] = ws
         offset = 0
 
     try:

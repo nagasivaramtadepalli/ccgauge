@@ -13,6 +13,7 @@ import unittest
 os.environ["NO_COLOR"] = "1"
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(_REPO, "ccgauge"))
+sys.path.insert(0, _REPO)  # so `import report` (repo root) works
 
 import render      # noqa: E402
 import suggest     # noqa: E402
@@ -245,6 +246,51 @@ class Phase2SuggestTests(unittest.TestCase):
         sev, text = suggest.top({"used_pct": 50, "just_compacted": True, "overhead_pct": 40})
         self.assertEqual(sev, suggest.WARN)
         self.assertIn("compacted", text.lower())
+
+
+class ArtifactReadFilterTests(unittest.TestCase):
+    def _scan(self, file_path, n):
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "s.jsonl")
+        lines = [
+            _assistant(1000, 0, 0, content=[
+                {"type": "tool_use", "id": "r%d" % i, "name": "Read", "input": {"file_path": file_path}}])
+            for i in range(n)
+        ]
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        return transcript.full_scan(path)
+
+    def test_internal_artifacts_not_flagged(self):
+        out = self._scan("/Users/x/.claude/projects/p/tool-results/toolu_abc.txt", 4)
+        self.assertIsNone(out["repeated_read"])
+
+    def test_tmp_paths_not_flagged(self):
+        out = self._scan("/tmp/scratch.txt", 4)
+        self.assertIsNone(out["repeated_read"])
+
+    def test_source_file_still_flagged(self):
+        out = self._scan("/proj/src/app.py", 3)
+        self.assertEqual(out["repeated_read"], {"path": "/proj/src/app.py", "count": 3})
+
+
+class ReportWindowTests(unittest.TestCase):
+    def test_explicit_wins(self):
+        import report
+        self.assertEqual(report.resolve_window(500000, "x", "/no/dir", {}), 500000)
+
+    def test_cached_window_preferred(self):
+        import report
+        cache_dir = tempfile.mkdtemp()
+        state = transcript._fresh("sid1")
+        state["window_size"] = 1_000_000
+        transcript._save_cache(cache_dir, "sid1", state)
+        self.assertEqual(report.resolve_window(None, "sid1", cache_dir, {"peak_total": 50000}), 1_000_000)
+
+    def test_peak_inference(self):
+        import report
+        self.assertEqual(report.resolve_window(None, "none", "/no/dir", {"peak_total": 300000}), 1_000_000)
+        self.assertEqual(report.resolve_window(None, "none", "/no/dir", {"current_total": 40000}), 200_000)
 
 
 if __name__ == "__main__":

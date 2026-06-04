@@ -27,6 +27,28 @@ import transcript  # noqa: E402
 _PROJECTS = os.path.join(os.path.expanduser("~"), ".claude", "projects")
 
 
+def _cache_dir():
+    return os.environ.get("CCGAUGE_CACHE_DIR") or os.path.join(
+        os.path.expanduser("~"), ".claude", "ccgauge", "cache")
+
+
+def resolve_window(explicit, session_id, cache_dir, summary):
+    """Best available context-window size for percentage math.
+
+    Priority: explicit --window > the size the status line cached for this session
+    (exact, from Claude Code's stdin) > inference from peak usage (200k vs 1M tiers).
+    Without this, a lightly-used 1M-window session would be scaled against 200k and
+    report an inflated percentage.
+    """
+    if explicit:
+        return explicit
+    cached = transcript.cached_window_size(session_id, cache_dir)
+    if cached:
+        return cached
+    peak = max(summary.get("peak_total") or 0, summary.get("current_total") or 0)
+    return 1_000_000 if peak > 200_000 else 200_000
+
+
 def _resolve(arg):
     files = glob.glob(os.path.join(_PROJECTS, "**", "*.jsonl"), recursive=True)
     if arg and arg not in ("latest", "") and arg.endswith(".jsonl") and os.path.exists(arg):
@@ -72,10 +94,9 @@ def main(argv=None):
     data = transcript.full_scan(path)
     fmt = render.fmt_tokens
 
-    window = args.window or 200000
+    session_id = os.path.splitext(os.path.basename(path))[0]
+    window = resolve_window(args.window, session_id, _cache_dir(), data)
     current = data.get("current_total") or 0
-    if current > window:
-        window = max(window, 1_000_000)
     overhead = data.get("fixed_overhead") or 0
 
     print()
